@@ -1,7 +1,7 @@
 {
   "name": "auto-session-title",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Automatically maintains emoji MMDD｜type｜topic Paseo session titles after each turn using the local Pi CLI.",
   "repository": {
     "type": "git",
