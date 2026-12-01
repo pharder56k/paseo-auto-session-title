@@ -1,72 +1,47 @@
 # Auto Session Title
 
-Paseo 插件：在会话连续空闲后，根据多轮对话内容自动重新提炼标题，格式默认为 `MMDD｜类型｜主题`。
+Paseo 插件：对齐 `oil-agy-title` 的命名规范与触发机制，在每轮对话结束后后台静默维护 `类型emoji  MMDD｜类型｜主题` 会话标题。
 
-## 功能
+## 核心机制
 
-- 会话完成一轮对话并空闲一段时间后，自动读取 timeline 中的多轮对话，重新总结标题。
-- 日期取自会话的 `createdAt`，按 `Asia/Shanghai` 转换为 `MMDD`，不会随后续对话变化。
-- 类型限定为 8 类：功能、设计、修复、优化、发布、探索、文档、研究。
-- 主题根据对话内容提炼，避开项目/目录名；信息不足时保留原名。
-- 用户手动改过标题后，该会话永久停止自动改名。
-- 可同步修改所属 workspace 的显示标题，让手机/桌面端侧栏直接显示新标题。
-- 设置项：空闲等待时间、模型来源（pi 默认 / 跟随本轮会话主模型 / 固定模型）、自定义提示词、是否同步工作区标题，以及历史会话立即扫描与一键解锁重命名。
+- **每轮结束后自动触发**：主会话完成一轮回复后约 1.2 秒后台评估（首轮空标题额外缓冲 1.5 秒防互相覆盖），多轮对话中主线转向时自动更新标题，不等待长时间空闲。
+- **统一标题格式**：`类型emoji  MMDD｜类型｜主题`（日期取自会话 `createdAt` 按 `Asia/Shanghai` 转换，后续不会漂移）：
+  - `🧩 功能` · `🎨 设计` · `🐛 修复` · `⚡ 优化` · `🚀 发布` · `🧭 探索` · `📝 文档` · `🔎 研究`
+- **零调用跳过与主线稳定**：内容 SHA-256 指纹未变化、同用户轮次重复回调、纯寒暄或最多 2 轮纯确认（如“好的/继续/收到”）直接跳过模型调用；同一主线继续讨论时保持原标题不变。
+- **并发、防竞态与重名消歧**：
+  - 全局并发槽（默认上限 2）防止批量扫描拉起过多 `pi` 进程；
+  - 写入前二次复核（推理期间有新消息、手改或归档则丢弃为 `stale_result`），写入前落盘 `pendingTitle` 并在写后读回核验；
+  - 自动检查同项目/同目录活跃会话重名，冲突时带上下文重定向重试一次。
+- **手改锁定与单会话命令**：检测到用户手工改名或创建时显式指定标题即永久锁定；在任意会话中使用 `/title preview | apply | lock | unlock | status` 或 `Cmd+K` 命令面板可直接预览、改名或单独锁定/解锁，并在时间线插入状态卡片。
+- **可观测与诊断**：基于 `pi -p --mode json` 记录每日 token 与费用账本及单会话审计日志，设置页支持 30 天用量概览与环境/模型一键探针自检（Doctor）。
 
-## 安装
+## 安装与依赖
 
-需要 Paseo >= 0.15.0，且 daemon 所在机器上已安装并登录 `pi` CLI（插件用它做标题提炼）。
+需要 Paseo `>= 0.15.0`，且 daemon 所在机器上已安装并登录 `pi` CLI。
 
-插件默认从 daemon 的 `PATH` 查找 `pi` 和 `paseo`，macOS / Linux / Windows 都适用；找不到时会检查常见的用户目录与系统目录（例如 `~/.local/bin/pi`、`~/.pi/agent/bin/pi`、`~/.npm-global/bin/paseo`）。如果命令装在其它位置，可在 daemon 环境中设置 `PASEO_AUTO_TITLE_PI_BIN` / `PASEO_AUTO_TITLE_PASEO_BIN` 指向可执行文件；修改环境变量后需要重启 daemon。插件日志开头的 `外部命令 pi=... paseo=...` 会显示实际使用的路径。
-
-从本仓库安装：
+插件默认从 daemon 的 `PATH` 查找 `pi` 和 `paseo`（兼容 macOS / Linux / Windows 及常见用户安装目录）；如需指定位置，可在 daemon 环境中设置 `PASEO_AUTO_TITLE_PI_BIN` / `PASEO_AUTO_TITLE_PASEO_BIN`。
 
 ```bash
 paseo plugin install github:pharder56k/paseo-auto-session-title
 ```
 
-私有仓库需要在 daemon 所在机器上先登录 GitHub CLI，并配置 git credential helper：
-
-```bash
-gh auth login
-gh auth setup-git
-```
-
-也可以先克隆仓库再本地安装：
-
-```bash
-git clone git@github.com:pharder56k/paseo-auto-session-title.git
-paseo plugin install /absolute/path/to/paseo-auto-session-title
-```
-
-安装后在 **设置 → 插件 → Auto Session Title → 齿轮图标** 打开设置页。首次打开会自动扫描已有会话。
-
-## 设置
-
-| 选项 | 默认值 | 说明 |
-|---|---|---|
-| 空闲等待时间 | 45 秒 | 连续空闲多久后自动改名，范围 5–3600 秒 |
-| 模型来源 | pi 默认模型 | 可选“跟随本轮会话主模型”或“固定模型” |
-| 自定义提示词 | 内置默认规则 | 可整段改写；`{MMDD}` 会替换为会话创建日期 |
-| 同步重命名工作区标题 | 开启 | 让侧栏会话名同步更新，只改显示标题 |
-| 立即扫描 / 强制重命名 | 手动操作 | 扫描未锁定的历史会话，或清除手改锁定后按最新多轮对话重新命名 |
-
-## 数据说明
-
-- 对话文本会作为提示词发送给本机 `pi` CLI 调用的模型服务；具体后端取决于设备上 `pi` 的配置。
-- 插件状态保存在 `~/.paseo/plugin-data/auto-session-title/state.json`，设置保存在 `~/.paseo/plugin-settings/auto-session-title/`。
-- 插件不会修改会话内容、项目名、项目归属、排序、置顶或归档状态。
-- 插件代码在 daemon 上以非沙箱方式运行，只应安装你信任的来源。
-
-## 开发
+或在本地开发目录安装：
 
 ```bash
 npm install
-npm run typecheck
-node --experimental-strip-types tests/self-check.ts
+paseo plugin install /absolute/path/to/paseo-auto-session-title
 ```
 
 修改源码后执行：
 
 ```bash
+npm run typecheck
+node --experimental-strip-types tests/self-check.ts
 paseo plugin reload auto-session-title
 ```
+
+## 设置与数据边界
+
+- **设置项**：全局启用开关、同步工作区显示标题、命名模型来源（`pi` 默认 / 跟随会话主模型 / 固定模型）、提取轮数（3–8）、字符预算（3000–20000）、最大并发数（1–6）、单次模型超时（10–120 秒）。
+- **发送数据**：仅把首轮目标、最近多轮对话摘录、当前标题和目录提示发送给本机 `pi` CLI 调用的模型服务；不会修改会话内容、项目归属、排序、置顶或归档状态。
+- **本地存储**：状态、每日用量账本（`usage/YYYY-MM-DD.jsonl`）与审计日志（`logs/<agentId>.jsonl`）保存在 `~/.paseo/plugin-data/auto-session-title/`，设置保存在 `~/.paseo/plugin-settings/auto-session-title/`。

@@ -87,6 +87,73 @@ export function resolveExecutable(options: ResolveExecutableOptions): string {
 }
 
 /** Spawn without a shell: arguments are passed verbatim as an array. */
-export function startCommand(bin: string, args: string[]) {
-  return spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+export function startCommand(
+  bin: string,
+  args: string[],
+  options?: { cwd?: string; env?: NodeJS.ProcessEnv },
+) {
+  return spawn(bin, args, {
+    stdio: ["ignore", "pipe", "pipe"],
+    ...(options?.cwd ? { cwd: options.cwd } : {}),
+    ...(options?.env ? { env: options.env } : {}),
+  });
+}
+
+/** Probe a CLI binary for availability and first-line version output. */
+export async function checkBinaryVersion(
+  bin: string,
+  args: string[] = ["--version"],
+  timeoutMs = 5_000,
+): Promise<{ found: boolean; version?: string }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (result: { found: boolean; version?: string }) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+
+    let child: ReturnType<typeof startCommand>;
+    try {
+      child = startCommand(bin, args);
+    } catch {
+      finish({ found: false });
+      return;
+    }
+
+    timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      finish({ found: false });
+    }, timeoutMs);
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (stdout.length < 4096) stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      if (stderr.length < 4096) stderr += chunk;
+    });
+    child.on("error", () => finish({ found: false }));
+    child.on("close", (code) => {
+      if (code !== 0) {
+        finish({ found: false });
+        return;
+      }
+      const line = `${stdout}\n${stderr}`
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find(Boolean);
+      finish(line ? { found: true, version: line.slice(0, 120) } : { found: true });
+    });
+  });
 }

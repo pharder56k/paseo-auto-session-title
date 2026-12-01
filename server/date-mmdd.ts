@@ -20,21 +20,3 @@ export function createdAtToMMDD(createdAt: string | null | undefined): string | 
   if (!month || !day || !/^\d{2}$/.test(month) || !/^\d{2}$/.test(day)) return null;
   return `${month}${day}`;
 }
-
-/**
- * 与 Paseo 内核 create-agent-title.js 一致的首行截取算法。
- * 用于判断当前标题是否仍是“系统按首行生成的默认标题”，
- * 若不是，则认定为用户自定义/手改，进入永久锁定。
- */
-export function deriveInitialAgentTitle(prompt: string | null | undefined): string | null {
-  if (typeof prompt !== "string") return null;
-  const firstContentLine = prompt
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (!firstContentLine) return null;
-  const normalized = firstContentLine.replace(/\s+/g, " ").trim();
-  if (!normalized) return null;
-  const clamped = normalized.slice(0, 60).trim();
-  return clamped.length > 0 ? clamped : null;
-}

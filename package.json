@@ -1,8 +1,8 @@
 {
   "name": "auto-session-title",
   "private": true,
-  "version": "0.2.2",
-  "description": "Automatically rename Paseo sessions after idle, using multi-turn conversation content and a customizable title prompt.",
+  "version": "0.3.0",
+  "description": "Automatically maintains emoji MMDD｜type｜topic Paseo session titles after each turn using the local Pi CLI.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/pharder56k/paseo-auto-session-title.git"

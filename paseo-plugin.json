@@ -1,11 +1,11 @@
 {
   "id": "auto-session-title",
   "name": "Auto Session Title",
-  "description": "Renames idle Paseo sessions from their conversations using the local Pi CLI.",
+  "description": "Automatically maintains emoji MMDD｜type｜topic Paseo session titles after each turn using the local Pi CLI, with lock protection, conflict disambiguation, and usage tracking.",
   "translations": {
     "zh-CN": {
       "name": "自动会话标题",
-      "description": "空闲后按 MMDD｜类型｜主题 自动重命名会话；用户手改后永久停止"
+      "description": "每轮对话后按 类型emoji MMDD｜类型｜主题 自动维护会话标题，支持手改锁定、重名消歧、/title 单会话管控与用量统计"
     }
   },
   "media": [

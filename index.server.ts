@@ -1,70 +1,43 @@
-import type {
-  PluginHookContext,
-  PluginServerContext,
-} from "@getpaseo/plugin/server";
-import { IDLE_MS, PASEO_BIN, PI_BIN, PLUGIN_ID } from "./server/config";
+import crypto from "node:crypto";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  extractContext,
-  fetchConversationEntries,
-  forbiddenNames,
-  type AgentSnapshotLike,
-  type TimelineHandleLike,
-} from "./server/context-extract";
-import { createdAtToMMDD, deriveInitialAgentTitle } from "./server/date-mmdd";
-import { renameAgent } from "./server/renamer";
-import { summarizeTitle } from "./server/summarizer";
-import { getAgentState, updateAgentState } from "./server/state-store";
-import {
+  agentActionRpc,
+  doctorRpc,
   namingSettings,
+  overviewRpc,
   scanRpc,
+  TITLE_CARD_KIND,
   type NamingSettingsValues,
+  type TitleCardData,
 } from "./shared/settings";
+import { checkBinaryVersion } from "./server/binaries";
+import { getDataDir, PASEO_BIN, PI_BIN, PLUGIN_ID, SETTLE_DELAY_MS } from "./server/config";
+import { getRecentAuditEvents, getUsageReport } from "./server/ledger";
+import { createNamingEngine, modelArgsFor } from "./server/naming-engine";
+import { getAgentState, listAgentStates, updateAgentState } from "./server/state-store";
+import { probePiHealth } from "./server/summarizer";
+import { createWorkerPool } from "./server/worker-pool";
 
-type PaseoLike = PluginHookContext["paseo"];
-
-async function readSettings(
-  settings: ReturnType<PluginServerContext["registerSettings"]>,
-): Promise<NamingSettingsValues | null> {
-  const result = await settings.read();
-  return result.status === "ready" ? (result.values as NamingSettingsValues) : null;
-}
-
-function modelArgsFor(values: NamingSettingsValues | null, snapshot: AgentSnapshotLike): string[] {
-  if (!values) return [];
-  if (values.modelMode === "follow-agent") {
-    const model = snapshot.model ?? snapshot.runtimeInfo?.model;
-    return model ? ["--model", model] : [];
-  }
-  if (values.modelMode === "fixed" && values.fixedModel.trim()) {
-    return ["--model", values.fixedModel.trim()];
-  }
-  return [];
-}
-
-async function syncWorkspaceTitle(
-  paseo: PaseoLike,
-  workspaceId: string | null | undefined,
-  title: string,
-): Promise<void> {
-  if (!workspaceId || !title) return;
-  try {
-    const handle = paseo.workspaces.ref(workspaceId);
-    const snapshot = await handle.refresh();
-    const current = snapshot?.name ?? handle.current()?.name ?? null;
-    if (current === title) return;
-    await handle.setTitle(title);
-    console.log(`[${PLUGIN_ID}] 工作区标题已同步 workspace=${workspaceId} -> ${title}`);
-  } catch (error) {
-    console.error(`[${PLUGIN_ID}] 工作区标题同步失败 workspace=${workspaceId}`, error);
-  }
-}
+const DEFAULT_SETTINGS_FALLBACK: NamingSettingsValues = namingSettings.schema.parse({});
 
 export default function contribute(server: PluginServerContext) {
   console.log(`[${PLUGIN_ID}] 外部命令 pi=${PI_BIN} paseo=${PASEO_BIN}`);
   const settings = server.registerSettings(namingSettings);
+  const workerPool = createWorkerPool();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
-  const running = new Set<string>();
   const explicitInitialTitles = new Set<string>();
+
+  async function readSettings(): Promise<NamingSettingsValues> {
+    const result = await settings.read();
+    return result.status === "ready"
+      ? (result.values as NamingSettingsValues)
+      : DEFAULT_SETTINGS_FALLBACK;
+  }
+
+  const engine = createNamingEngine({
+    readSettings,
+    workerPool,
+  });
 
   function cancel(agentId: string): void {
     const timer = timers.get(agentId);
@@ -74,144 +47,22 @@ export default function contribute(server: PluginServerContext) {
     }
   }
 
-  async function runIdle(
-    agentId: string,
-    turnId: string,
-    paseo: PaseoLike,
-    fallbackTitle: string | null,
-    fallbackCwd: string | null,
-    force = false,
-  ): Promise<void> {
-    timers.delete(agentId);
-    if (running.has(agentId)) return;
-    running.add(agentId);
-
-    try {
-      let state = getAgentState(agentId);
-      if (state.locked) return;
-
-      const handle = paseo.agents.ref(agentId);
-      // SAFETY: the SDK timeline exposes refetch with the same shape used by
-      // fetchConversationEntries; the cast only narrows its structural type.
-      const { entries, firstUserText, agent: pageAgent } = await fetchConversationEntries(
-        handle.timeline as unknown as TimelineHandleLike,
-      );
-
-      let snapshot = pageAgent;
-      if (!snapshot) {
-        const refreshed = await handle.refresh();
-        // SAFETY: a refreshed agent and AgentSnapshotLike share the fields read
-        // here (title, cwd, createdAt, workspaceId, model and activity flags).
-        snapshot = (refreshed?.agent ?? null) as unknown as AgentSnapshotLike | null;
-      }
-      if (!snapshot) return;
-      if (snapshot.archivedAt || snapshot.background) return;
-      if (!force && snapshot.activeTurn) return;
-
-      const currentTitle = snapshot.title ?? fallbackTitle ?? null;
-      const derived = deriveInitialAgentTitle(firstUserText);
-
-      // 用户手改检测：
-      // 1) 插件已经写入过 lastPluginTitle，之后标题被改成了别的值 -> 用户手改，锁定
-      // 2) 插件已记录过 provisionalTitle（刚开第一轮时的标题），在插件首次改名前被改成了别的值 -> 用户手改，锁定
-      // 注意：不再在“首次观察到某老会话”时仅仅因为 currentTitle !== derived 就锁死！
-      // 因为长会话翻页、或其它首轮改名插件（如 better-paseo）都会让初始标题不等于 derived，那属于误锁。
-      if (!force) {
-        if (state.lastPluginTitle) {
-          if (currentTitle !== state.lastPluginTitle) {
-            updateAgentState(agentId, { locked: true, lockReason: "user_renamed" });
-            console.log(`[${PLUGIN_ID}] 检测到用户手改，永久锁定 agent=${agentId}`);
-            return;
-          }
-        } else if (state.provisionalTitle !== null) {
-          if (currentTitle !== state.provisionalTitle) {
-            updateAgentState(agentId, {
-              locked: true,
-              lockReason: "user_renamed_before_first_summary",
-            });
-            console.log(`[${PLUGIN_ID}] 首次定稿前检测到用户手改，永久锁定 agent=${agentId}`);
-            return;
-          }
-        }
-      }
-
-      const values = await readSettings(settings);
-
-      if (state.lastSummarizedTurnId === turnId) {
-        if (state.lastPluginTitle && values?.syncWorkspaceTitle !== false) {
-          await syncWorkspaceTitle(paseo, snapshot.workspaceId, state.lastPluginTitle);
-        }
-        return;
-      }
-
-      const provisional = state.provisionalTitle ?? currentTitle ?? derived;
-      if (!state.provisionalTitle) {
-        state = updateAgentState(agentId, { provisionalTitle: provisional });
-      }
-
-      const mmdd = createdAtToMMDD(snapshot.createdAt);
-      if (!mmdd) {
-        console.error(`[${PLUGIN_ID}] createdAt 无效，跳过 agent=${agentId}`);
-        updateAgentState(agentId, { lastSummarizedTurnId: turnId });
-        return;
-      }
-
-      const forbidden = forbiddenNames(snapshot.cwd ?? fallbackCwd);
-      const context = extractContext(entries, currentTitle, mmdd);
-      const decision = await summarizeTitle({
-        context,
-        originalTitle: currentTitle,
-        forbidden,
-        mmdd,
-        customPrompt: values?.customPrompt,
-        modelArgs: modelArgsFor(values, snapshot),
-      });
-      console.log(
-        `[${PLUGIN_ID}] 总结结果 agent=${agentId} decision=${JSON.stringify(decision)} current=${JSON.stringify(currentTitle)}`,
-      );
-
-      if (!decision.decided) {
-        console.log(`[${PLUGIN_ID}] 主题无法确定，保留原名 agent=${agentId}`);
-        updateAgentState(agentId, { lastSummarizedTurnId: turnId });
-        return;
-      }
-
-      const newTitle = decision.title;
-      if (newTitle === currentTitle) {
-        updateAgentState(agentId, { lastSummarizedTurnId: turnId });
-        if (values?.syncWorkspaceTitle !== false) {
-          await syncWorkspaceTitle(paseo, snapshot.workspaceId, newTitle);
-        }
-        return;
-      }
-
-      const ok = await renameAgent(agentId, newTitle);
-      if (ok) {
-        updateAgentState(agentId, {
-          lastPluginTitle: newTitle,
-          lastSummarizedTurnId: turnId,
-        });
-        if (values?.syncWorkspaceTitle !== false) {
-          await syncWorkspaceTitle(paseo, snapshot.workspaceId, newTitle);
-        }
-      }
-    } catch (error) {
-      console.error(`[${PLUGIN_ID}] idle summarize failed agent=${agentId}`, error);
-    } finally {
-      running.delete(agentId);
-    }
-  }
-
   server.handle(scanRpc, async (input, context) => {
+    const currentSettings = await readSettings();
     const listed = await context.paseo.agents.list();
     const allEntries = listed.entries ?? [];
     const ids = input.agentIds?.length ? new Set(input.agentIds) : null;
     const entries = ids ? allEntries.filter((entry) => ids.has(entry.agent.id)) : allEntries;
     const force = input.force === true || ids !== null;
+
+    if (!currentSettings.enabled && !force) {
+      return { scanned: allEntries.length, scheduled: 0, skippedDisabled: true };
+    }
+
     let scheduled = 0;
     for (const entry of entries) {
       const agent = entry.agent;
-      if (agent.archivedAt || agent.background) continue;
+      if (agent.archivedAt || agent.background || agent.internal) continue;
       const state = getAgentState(agent.id);
       if (state.locked && !force) continue;
       if (force) {
@@ -220,25 +71,166 @@ export default function contribute(server: PluginServerContext) {
           lockReason: null,
           provisionalTitle: null,
           lastPluginTitle: null,
-          lastSummarizedTurnId: null,
+          lastSeenTitle: agent.title ?? null,
+          pendingTitle: null,
+          lastTurnId: null,
+          lastFingerprint: null,
+          confirmationSkips: 0,
         });
       }
+
       const id = agent.id;
       const title = agent.title ?? null;
       const cwd = agent.cwd ?? null;
+      cancel(id);
       const timer = setTimeout(() => {
-        void runIdle(id, `forced:${id}`, context.paseo, title, cwd, force);
-      }, 800 + scheduled * 300);
+        timers.delete(id);
+        void engine.processAgent({
+          agentId: id,
+          paseo: context.paseo,
+          mode: "auto",
+          force,
+          fallbackTitle: title,
+          fallbackCwd: cwd,
+        });
+      }, 200 + scheduled * 80);
       timers.set(id, timer);
       scheduled += 1;
     }
-    console.log(`[${PLUGIN_ID}] 扫描已有会话：共 ${allEntries.length}，选中 ${entries.length}，安排 ${scheduled}`);
-    return { scanned: allEntries.length, scheduled };
+    console.log(
+      `[${PLUGIN_ID}] 扫描已有会话：共 ${allEntries.length}，选中 ${entries.length}，安排 ${scheduled}`,
+    );
+    return { scanned: allEntries.length, scheduled, skippedDisabled: false };
+  });
+
+  server.handle(agentActionRpc, async (input, context) => {
+    cancel(input.agentId);
+
+    let result;
+    if (input.action === "lock") {
+      result = await engine.lockAgentTitle(input.agentId, context.paseo);
+    } else if (input.action === "unlock") {
+      result = await engine.unlockAgentTitle(input.agentId, context.paseo);
+    } else if (input.action === "status") {
+      result = await engine.getAgentTitleStatus(input.agentId, context.paseo);
+    } else {
+      result = await engine.processAgent({
+        agentId: input.agentId,
+        paseo: context.paseo,
+        mode: input.action === "preview" ? "preview" : "apply",
+      });
+    }
+
+    if (input.appendTimeline) {
+      const cardData: TitleCardData = {
+        action: result.action,
+        status: result.status,
+        title: result.title,
+        previousTitle: result.previousTitle,
+        candidateTitle: result.candidateTitle,
+        reason: result.reason,
+        locked: result.locked,
+        lockReason: result.lockReason,
+        provider: result.provider,
+        model: result.model,
+        totalTokens: result.usage?.totalTokens,
+        error: result.error,
+      };
+      try {
+        await context.paseo.agents.ref(input.agentId).timeline.append({
+          id: crypto.randomUUID(),
+          type: "plugin",
+          kind: TITLE_CARD_KIND,
+          version: 1,
+          data: cardData,
+        });
+      } catch (error) {
+        console.error(`[${PLUGIN_ID}] 写入 timeline 卡片失败 agent=${input.agentId}`, error);
+      }
+    }
+
+    return result;
+  });
+
+  server.handle(overviewRpc, async (input) => {
+    const currentSettings = await readSettings();
+    const states = listAgentStates();
+    const pool = workerPool.stats();
+    const usage = getUsageReport(input.days ?? 30);
+    const recentEvents = getRecentAuditEvents(8).map((ev) => ({
+      time: ev.time,
+      agentId: ev.agentId,
+      status: ev.status,
+      title: ev.title,
+      reason: ev.reason,
+    }));
+
+    return {
+      enabled: currentSettings.enabled,
+      trackedAgents: states.length,
+      lockedAgents: states.filter((entry) => entry.state.locked).length,
+      activeWorkers: pool.active,
+      queuedWorkers: pool.queued,
+      usage,
+      recentEvents,
+    };
+  });
+
+  server.handle(doctorRpc, async (input) => {
+    const rawSettings = await settings.read();
+    const currentSettings =
+      rawSettings.status === "ready"
+        ? (rawSettings.values as NamingSettingsValues)
+        : DEFAULT_SETTINGS_FALLBACK;
+
+    const [piCheck, paseoCheck] = await Promise.all([
+      checkBinaryVersion(PI_BIN, ["--version"], 5_000),
+      checkBinaryVersion(PASEO_BIN, ["--version"], 5_000),
+    ]);
+
+    let probe:
+      | {
+          ok: boolean;
+          provider?: string;
+          model?: string;
+          durationMs: number;
+          error?: string;
+        }
+      | undefined;
+
+    if (input.probeModel && piCheck.found) {
+      const args = modelArgsFor(
+        {
+          modelMode: currentSettings.modelMode === "follow-agent" ? "default" : currentSettings.modelMode,
+          fixedModel: currentSettings.fixedModel,
+        },
+        {},
+      );
+      probe = await probePiHealth(args, Math.min(25_000, currentSettings.modelTimeoutSeconds * 1000));
+    }
+
+    return {
+      piBin: PI_BIN,
+      piFound: piCheck.found,
+      piVersion: piCheck.version,
+      paseoBin: PASEO_BIN,
+      paseoFound: paseoCheck.found,
+      paseoVersion: paseoCheck.version,
+      dataDir: getDataDir(),
+      settingsReady: rawSettings.status === "ready",
+      ...(probe
+        ? {
+            probeOk: probe.ok,
+            probeProvider: probe.provider,
+            probeModel: probe.model,
+            probeDurationMs: probe.durationMs,
+            probeError: probe.error,
+          }
+        : {}),
+    };
   });
 
   const offCreate = server.addHook("agent.create.before", async ({ request }) => {
-    // 只有用户/调用方在创建会话时显式传入了 config.title，才标记为自定义初始标题。
-    // 这里还拿不到 agentId，所以通过临时集合记录该显式标题，在 create.after 中绑定到 agentId。
     const explicit =
       typeof request.config.title === "string" && request.config.title.trim().length > 0
         ? request.config.title.trim()
@@ -250,7 +242,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const offCreated = server.addHook("agent.create.after", async ({ agent }) => {
-    if (agent.background) return;
+    if (agent.background || agent.parentAgentId) return;
     const title = typeof agent.title === "string" ? agent.title.trim() : "";
     if (title && explicitInitialTitles.has(title)) {
       explicitInitialTitles.delete(title);
@@ -258,6 +250,8 @@ export default function contribute(server: PluginServerContext) {
         locked: true,
         lockReason: "explicit_create_title",
         provisionalTitle: title,
+        lastSeenTitle: title,
+        updatedAt: Math.floor(Date.now() / 1000),
       });
       console.log(`[${PLUGIN_ID}] 创建时显式指定了标题，永久锁定 agent=${agent.id}`);
     }
@@ -265,18 +259,37 @@ export default function contribute(server: PluginServerContext) {
 
   const offBefore = server.addHook("agent.turn.before", async ({ agent }) => {
     cancel(agent.id);
-    if (agent.background) return;
-    const state = getAgentState(agent.id);
+    if (agent.background || agent.parentAgentId) return;
+    let state = getAgentState(agent.id);
     if (state.locked) return;
+
     const currentTitle = agent.title ?? null;
-    // 在新一轮开始时就校验：如果之前插件写过标题（或记录过初始标题），而现在变了，说明用户在两轮之间手动改了名
-    if (state.lastPluginTitle && currentTitle && currentTitle !== state.lastPluginTitle) {
-      updateAgentState(agent.id, { locked: true, lockReason: "user_renamed" });
-      console.log(`[${PLUGIN_ID}] 新一轮开始前检测到用户手改，永久锁定 agent=${agent.id}`);
-      return;
+    if (state.pendingTitle && currentTitle && state.pendingTitle === currentTitle) {
+      state = updateAgentState(agent.id, {
+        lastSeenTitle: currentTitle,
+        lastPluginTitle: currentTitle,
+        pendingTitle: null,
+      });
     }
-    if (
-      !state.lastPluginTitle &&
+
+    const established = Boolean(state.lastFingerprint || state.lastPluginTitle);
+    if (established && currentTitle) {
+      if (
+        (state.lastSeenTitle !== null && currentTitle !== state.lastSeenTitle) ||
+        (state.lastPluginTitle && currentTitle !== state.lastPluginTitle)
+      ) {
+        updateAgentState(agent.id, {
+          locked: true,
+          lockReason: "user_renamed",
+          lastSeenTitle: currentTitle,
+          pendingTitle: null,
+          updatedAt: Math.floor(Date.now() / 1000),
+        });
+        console.log(`[${PLUGIN_ID}] 新一轮开始前检测到用户手改，永久锁定 agent=${agent.id}`);
+        return;
+      }
+    } else if (
+      !established &&
       state.provisionalTitle !== null &&
       currentTitle &&
       currentTitle !== state.provisionalTitle
@@ -284,31 +297,46 @@ export default function contribute(server: PluginServerContext) {
       updateAgentState(agent.id, {
         locked: true,
         lockReason: "user_renamed_before_first_summary",
+        lastSeenTitle: currentTitle,
+        pendingTitle: null,
+        updatedAt: Math.floor(Date.now() / 1000),
       });
       console.log(`[${PLUGIN_ID}] 首次定稿前检测到用户手改，永久锁定 agent=${agent.id}`);
       return;
     }
+
     if (state.provisionalTitle === null && currentTitle) {
-      updateAgentState(agent.id, { provisionalTitle: currentTitle });
+      updateAgentState(agent.id, {
+        provisionalTitle: currentTitle,
+        lastSeenTitle: state.lastSeenTitle ?? currentTitle,
+      });
     }
   });
 
   const offAfter = server.addHook(
     "agent.turn.after",
-    async ({ agent, turnId, outcome }, context) => {
-      if (outcome.kind !== "completed" || agent.background) return;
+    async ({ agent, outcome }, context) => {
+      if (outcome.kind !== "completed" || agent.background || agent.parentAgentId) return;
       cancel(agent.id);
-      const values = await readSettings(settings);
-      const idleMs = (values?.idleSeconds ?? IDLE_MS / 1000) * 1000;
+      const values = await readSettings();
+      if (!values.enabled) return;
+
       const paseo = context.paseo;
       const title = agent.title ?? null;
       const cwd = agent.cwd ?? null;
       const id = agent.id;
-      const turn = turnId ?? "";
 
       const timer = setTimeout(() => {
-        void runIdle(id, turn, paseo, title, cwd);
-      }, idleMs);
+        timers.delete(id);
+        void engine.processAgent({
+          agentId: id,
+          paseo,
+          mode: "auto",
+          fromHook: true,
+          fallbackTitle: title,
+          fallbackCwd: cwd,
+        });
+      }, SETTLE_DELAY_MS);
       timers.set(id, timer);
     },
   );
