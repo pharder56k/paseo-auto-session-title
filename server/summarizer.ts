@@ -479,7 +479,7 @@ async function callPiOnce(input: {
 }
 
 /**
- * 含纯寒暄零调用短路与旧格式保守 keep 自动迁移重试的命名入口（对齐 oil-agy-title）。
+ * 含纯寒暄零调用短路与旧格式保守 keep 自动迁移重试的命名入口。
  */
 export async function generateTitleWithRetries(
   input: GenerateTitleInput,

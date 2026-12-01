@@ -13,9 +13,9 @@ export const TYPES = TITLE_TYPES;
 export { POLICY_VERSION, TYPE_EMOJI };
 export type { TitleType };
 
-/** 每轮结束后立即触发前的落盘稳定等待（毫秒，对齐 oil-agy-title 的 1.2s） */
+/** 每轮结束后立即触发前的落盘稳定等待（毫秒） */
 export const SETTLE_DELAY_MS = 1_200;
-/** 首轮尚无标题时的缓冲等待（毫秒，对齐 oil-agy-title 的 1.5s，避免与客户端初始标题互相覆盖） */
+/** 首轮尚无标题时的缓冲等待（毫秒，避免与客户端初始标题互相覆盖） */
 export const FIRST_TURN_GRACE_MS = 1_500;
 /** 本机 pi 调用超时（毫秒） */
 export const PI_TIMEOUT_MS = 45_000;

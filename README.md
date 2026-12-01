@@ -1,6 +1,8 @@
 # Auto Session Title
 
-Paseo 插件：对齐 `oil-agy-title` 的命名规范与触发机制，在每轮对话结束后后台静默维护 `类型emoji  MMDD｜类型｜主题` 会话标题。
+## 界面预览
+
+<img src="assets/settings-full.png" width="560" alt="Auto Session Title 设置页" />
 
 ## 核心机制
 

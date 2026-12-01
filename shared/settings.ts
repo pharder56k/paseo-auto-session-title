@@ -29,7 +29,7 @@ export const POLICY_VERSION = 3;
 export const TITLE_CARD_KIND = "title-status";
 
 /**
- * 标准命名提示词（直接对齐 oil-agy-title/prompts/naming.md）；
+ * 标准命名提示词；
  * {MMDD} 会在运行时替换为会话 createdAt 按 Asia/Shanghai 得到的月日。
  */
 export const NAMING_PROMPT = `你是 Paseo 会话标题编辑器。只依据输入 JSON 返回一行 JSON，不调用任何工具。

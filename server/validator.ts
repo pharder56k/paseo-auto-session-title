@@ -75,7 +75,7 @@ function containsDisallowedEmoji(text: string): boolean {
 }
 
 /**
- * 严格校验并规范化模型输出的标题候选（对齐 oil-agy-title 的 validate_candidate）：
+ * 严格校验并规范化模型输出的标题候选：
  * - 输出结构固定为「类型emoji \u00a0MMDD｜类型｜主题」
  * - 若传入 expectedMmdd，钉住会话创建日期，防止模型漂移
  */

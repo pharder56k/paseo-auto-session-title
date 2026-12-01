@@ -303,7 +303,7 @@ export function createNamingEngine(deps: NamingEngineDeps) {
           };
         }
 
-        // 对齐 oil-agy-title：首轮刚结束且尚未写入初始标题时，稍等再读一次防止与客户端初始标题互相覆盖
+        // 首轮刚结束且尚未写入初始标题时，稍等再读一次防止与客户端初始标题互相覆盖
         if (params.fromHook && !snapshot.title && collectTurns(loaded.entries).length <= 1) {
           await sleepFn(FIRST_TURN_GRACE_MS);
           const retried = await loadAgentContext(paseo, agentId, settings.recentTurns);
