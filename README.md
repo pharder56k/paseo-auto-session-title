@@ -2,6 +2,12 @@
 
 ## 界面预览
 
+重命名后的会话列表（`类型emoji MMDD｜类型｜主题`，手改过的标题自动锁定不再覆盖）：
+
+<img src="assets/session-list.png" width="700" alt="Auto Session Title 重命名后的会话列表" />
+
+设置页（命名模型来源、提取轮数、字符预算、并发上限、历史扫描、运行概览与 Doctor 自检）：
+
 <img src="assets/settings-full.png" width="560" alt="Auto Session Title 设置页" />
 
 ## 核心机制
